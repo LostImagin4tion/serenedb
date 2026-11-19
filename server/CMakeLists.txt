@@ -69,6 +69,20 @@ add_custom_command(
     VERBATIM
 )
 
+if(SDB_IVF_BUILD_CUDA)
+    file(
+        RELATIVE_PATH
+        sdb_ivf_cuda_libdir
+        "${CMAKE_INSTALL_FULL_BINDIR}"
+        "${CMAKE_INSTALL_FULL_LIBDIR}"
+    )
+    set_property(
+        TARGET serenedb
+        APPEND
+        PROPERTY INSTALL_RPATH "$ORIGIN/${sdb_ivf_cuda_libdir}"
+    )
+endif()
+
 install(TARGETS serenedb RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR} OPTIONAL)
 install(
     PROGRAMS $<TARGET_FILE_DIR:serenedb>/serened
