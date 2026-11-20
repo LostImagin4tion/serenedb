@@ -25,10 +25,14 @@
 #include <chrono>
 #include <core_functions/array_kernels.hpp>
 #include <cstdlib>
+#include <duckdb/common/vector_size.hpp>
 #include <limits>
 #include <optional>
 
 #include "iresearch/formats/ivf/clustering.hpp"
+#ifdef SDB_IVF_BUILD_CUDA
+#include "iresearch/formats/ivf/ivf_cuda.hpp"
+#endif
 #include "iresearch/formats/ivf/quantizers/common.hpp"
 #include "iresearch/index/vector_distance.hpp"
 #include "iresearch/utils/log.hpp"
@@ -86,6 +90,18 @@ class PanoramaQuantizerWriter final : public QuantizerWriter {
       _train_time += Clock::now() - start;
     }
     SDB_ASSERT(!_rotation.A.empty());
+#ifdef SDB_IVF_BUILD_CUDA
+    static const bool cuda = std::getenv("SDB_IVF_PCA_CUDA") != nullptr;
+    if (cuda && _metric == VectorMetric::InnerProduct) {
+      SDB_ASSERT(!_rotation.have_bias);
+      const auto init_start = _profile ? Clock::now() : Clock::time_point{};
+      _cuda_pca = std::make_unique<IvfCudaPca>(
+        static_cast<int32_t>(_d), STANDARD_VECTOR_SIZE, _rotation.A.data());
+      if (_profile) {
+        _cuda_init_time += Clock::now() - init_start;
+      }
+    }
+#endif
     _pano = MakePanorama(_d, faiss::Panorama::kDefaultBatchSize);
     SDB_ASSERT(_pano->n_levels == PanoramaLevels(_d));
   }
@@ -111,6 +127,27 @@ class PanoramaQuantizerWriter final : public QuantizerWriter {
     if (_profile) {
       _encoded_rows += n;
     }
+    const float* transformed = nullptr;
+#ifdef SDB_IVF_BUILD_CUDA
+    if (_cuda_pca) {
+      const auto start = _profile ? Clock::now() : Clock::time_point{};
+      _cuda_output.resize(n * size_t{_d});
+      for (size_t off = 0; off < n;) {
+        const auto take = std::min<size_t>(STANDARD_VECTOR_SIZE, n - off);
+        _cuda_pca->Apply(static_cast<int32_t>(take), vecs + off * _d,
+                         _cuda_output.data() + off * _d);
+        off += take;
+        if (_profile) {
+          ++_cuda_batches;
+        }
+      }
+      transformed = _cuda_output.data();
+      if (_profile) {
+        _apply_time += Clock::now() - start;
+        _cuda_rows += n;
+      }
+    }
+#endif
     const size_t batch = _pano->batch_size;
     if (_stage.empty()) {
       _stage.resize(batch * size_t{_d});
@@ -118,8 +155,13 @@ class PanoramaQuantizerWriter final : public QuantizerWriter {
     for (size_t off = 0; off < n;) {
       const size_t take = std::min(batch - _pending, n - off);
       const auto start = _profile ? Clock::now() : Clock::time_point{};
-      _rotation.apply_noalloc(static_cast<faiss::idx_t>(take), vecs + off * _d,
-                              _stage.data() + _pending * size_t{_d});
+      float* destination = _stage.data() + _pending * size_t{_d};
+      if (transformed) {
+        std::copy_n(transformed + off * _d, take * size_t{_d}, destination);
+      } else {
+        _rotation.apply_noalloc(static_cast<faiss::idx_t>(take),
+                                vecs + off * _d, destination);
+      }
       if (_profile) {
         _apply_time += Clock::now() - start;
       }
@@ -148,7 +190,9 @@ class PanoramaQuantizerWriter final : public QuantizerWriter {
         " pca_apply_us=", duration_cast<microseconds>(_apply_time).count(),
         " layout_us=", duration_cast<microseconds>(_layout_time).count(),
         " payload_write_us=", duration_cast<microseconds>(_write_time).count(),
-        " payload_bytes=", _bytes_written);
+        " payload_bytes=", _bytes_written,
+        " cuda_init_us=", duration_cast<microseconds>(_cuda_init_time).count(),
+        " cuda_rows=", _cuda_rows, " cuda_batches=", _cuda_batches);
     }
   }
 
@@ -208,6 +252,13 @@ class PanoramaQuantizerWriter final : public QuantizerWriter {
   Clock::duration _write_time{};
   size_t _encoded_rows = 0;
   size_t _bytes_written = 0;
+  Clock::duration _cuda_init_time{};
+  size_t _cuda_rows = 0;
+  size_t _cuda_batches = 0;
+#ifdef SDB_IVF_BUILD_CUDA
+  std::unique_ptr<IvfCudaPca> _cuda_pca;
+  std::vector<float> _cuda_output;
+#endif
 };
 
 template<VectorMetric M>
