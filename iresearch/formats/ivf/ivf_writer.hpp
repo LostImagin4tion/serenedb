@@ -21,6 +21,7 @@
 #pragma once
 
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -121,6 +122,7 @@ class IvfTermReader final : public BasicTermReader, public TermPayloadWriter {
   bool _normalize;
   size_t _count;
   size_t _term_idx = 0;
+  std::chrono::steady_clock::duration _gather_time{};
   FieldMeta _meta;
   mutable std::unique_ptr<IvfTermIterator> _it;
 };

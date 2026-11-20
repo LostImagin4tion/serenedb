@@ -25,6 +25,8 @@
 
 #include <absl/algorithm/container.h>
 
+#include <chrono>
+#include <cstdlib>
 #include <duckdb/storage/buffer_manager.hpp>
 
 #include "index_meta.hpp"
@@ -121,6 +123,12 @@ void SegmentWriter::FlushFields(FlushState& state,
 
 SegmentInputs SegmentWriter::flush(SegmentMeta& meta,
                                    DocumentMaskBuilder& docs_mask) {
+  using Clock = std::chrono::steady_clock;
+  static const bool profile = std::getenv("SDB_IVF_BUILD_PROFILE") != nullptr;
+  const auto start = profile ? Clock::now() : Clock::time_point{};
+  auto columns_done = start;
+  auto ann_done = start;
+  bool has_ivf = false;
   FlushState state{
     .dir = &_dir,
     .norms = this,
@@ -137,11 +145,13 @@ SegmentInputs SegmentWriter::flush(SegmentMeta& meta,
     _fields.FinalizeNorms();
     CopyColumns();
     _col_writer->Commit(buffered_docs());
+    columns_done = profile ? Clock::now() : Clock::time_point{};
     if (_ann_env != nullptr) {
       GetBlocking(_col_writer->ComputeAnn(_ann_env).ToFuture());
     } else {
       GetReady(_col_writer->ComputeAnn(/*env=*/nullptr).ToFuture());
     }
+    ann_done = profile ? Clock::now() : Clock::time_point{};
     ann_writers = _col_writer->TakeAnnWriters();
     _col_reader = _col_writer->TakeReader();
     _col_writer.reset();
@@ -155,9 +165,11 @@ SegmentInputs SegmentWriter::flush(SegmentMeta& meta,
     std::optional<ReadContext> ivf_ctx;
     const auto cluster_readers =
       PrepareIvfClusterReaders(ann_writers, _col_reader.get(), ivf_ctx);
+    has_ivf = !cluster_readers.empty();
     FlushFields(state, cluster_readers);
     postings = _field_writer->TakePostings();
   }
+  const auto fields_done = profile ? Clock::now() : Clock::time_point{};
 
   for (const auto& w : ann_writers) {
     if (w) {
@@ -177,6 +189,18 @@ SegmentInputs SegmentWriter::flush(SegmentMeta& meta,
   meta.live_docs_count =
     meta.docs_count - static_cast<doc_id_t>(docs_mask.Count());
   meta.kinds = SegmentFileKinds(_dir.FlushTracked(meta.byte_size));
+  if (profile && has_ivf) {
+    using std::chrono::duration_cast;
+    using std::chrono::microseconds;
+    SDB_DEBUG(
+      IRESEARCH, "IVF segment write profile rows=", state.doc_count,
+      " columns_us=", duration_cast<microseconds>(columns_done - start).count(),
+      " ann_us=", duration_cast<microseconds>(ann_done - columns_done).count(),
+      " fields_us=",
+      duration_cast<microseconds>(fields_done - ann_done).count(),
+      " finalize_us=",
+      duration_cast<microseconds>(Clock::now() - fields_done).count());
+  }
   return inputs;
 }
 

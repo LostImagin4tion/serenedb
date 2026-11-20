@@ -22,13 +22,16 @@
 #include <faiss/impl/Panorama.h>
 #include <faiss/utils/ordered_key_value.h>
 
+#include <chrono>
 #include <core_functions/array_kernels.hpp>
+#include <cstdlib>
 #include <limits>
 #include <optional>
 
 #include "iresearch/formats/ivf/clustering.hpp"
 #include "iresearch/formats/ivf/quantizers/common.hpp"
 #include "iresearch/index/vector_distance.hpp"
+#include "iresearch/utils/log.hpp"
 #include "iresearch/utils/misc.hpp"
 
 namespace irs::quantizers {
@@ -59,6 +62,8 @@ faiss::Panorama MakePanorama(uint32_t d, size_t batch_size) {
 }
 
 class PanoramaQuantizerWriter final : public QuantizerWriter {
+  using Clock = std::chrono::steady_clock;
+
  public:
   PanoramaQuantizerWriter(uint32_t d, VectorMetric metric)
     : _d{d}, _metric{metric} {}
@@ -75,7 +80,11 @@ class PanoramaQuantizerWriter final : public QuantizerWriter {
     if (!PanoramaApplies(_metric, _d) || n < _d) {
       return;
     }
+    const auto start = _profile ? Clock::now() : Clock::time_point{};
     _rotation = TrainPcaRotation(vecs, n, _d);
+    if (_profile) {
+      _train_time += Clock::now() - start;
+    }
     SDB_ASSERT(!_rotation.A.empty());
     _pano = MakePanorama(_d, faiss::Panorama::kDefaultBatchSize);
     SDB_ASSERT(_pano->n_levels == PanoramaLevels(_d));
@@ -99,14 +108,21 @@ class PanoramaQuantizerWriter final : public QuantizerWriter {
                     n * size_t{_d} * sizeof(float));
       return;
     }
+    if (_profile) {
+      _encoded_rows += n;
+    }
     const size_t batch = _pano->batch_size;
     if (_stage.empty()) {
       _stage.resize(batch * size_t{_d});
     }
     for (size_t off = 0; off < n;) {
       const size_t take = std::min(batch - _pending, n - off);
+      const auto start = _profile ? Clock::now() : Clock::time_point{};
       _rotation.apply_noalloc(static_cast<faiss::idx_t>(take), vecs + off * _d,
                               _stage.data() + _pending * size_t{_d});
+      if (_profile) {
+        _apply_time += Clock::now() - start;
+      }
       _pending += take;
       off += take;
       if (_pending == batch) {
@@ -117,13 +133,23 @@ class PanoramaQuantizerWriter final : public QuantizerWriter {
   }
 
   void Finish(IndexOutput& out) final {
-    if (_pending == 0) {
-      return;
+    if (_pending != 0) {
+      const size_t batch = _pano->batch_size;
+      std::fill(_stage.begin() + _pending * size_t{_d}, _stage.end(), 0.f);
+      WriteBatch(out, _stage.data(), batch);
+      _pending = 0;
     }
-    const size_t batch = _pano->batch_size;
-    std::fill(_stage.begin() + _pending * size_t{_d}, _stage.end(), 0.f);
-    WriteBatch(out, _stage.data(), batch);
-    _pending = 0;
+    if (_profile && _pano) {
+      using std::chrono::duration_cast;
+      using std::chrono::microseconds;
+      SDB_DEBUG(
+        IRESEARCH, "IVF Panorama profile rows=", _encoded_rows,
+        " pca_train_us=", duration_cast<microseconds>(_train_time).count(),
+        " pca_apply_us=", duration_cast<microseconds>(_apply_time).count(),
+        " layout_us=", duration_cast<microseconds>(_layout_time).count(),
+        " payload_write_us=", duration_cast<microseconds>(_write_time).count(),
+        " payload_bytes=", _bytes_written);
+    }
   }
 
   uint32_t PendingLanes() const noexcept final {
@@ -147,6 +173,7 @@ class PanoramaQuantizerWriter final : public QuantizerWriter {
 
  private:
   void WriteBatch(IndexOutput& out, const float* src, size_t count) {
+    const auto start = _profile ? Clock::now() : Clock::time_point{};
     auto pano = MakePanorama(_d, count);
     _cums.assign(count * (pano.n_levels + 1), 0.f);
     _codes.resize(count * size_t{_d});
@@ -154,10 +181,16 @@ class PanoramaQuantizerWriter final : public QuantizerWriter {
     pano.copy_codes_to_level_layout(reinterpret_cast<uint8_t*>(_codes.data()),
                                     0, count,
                                     reinterpret_cast<const uint8_t*>(src));
+    const auto write_start = _profile ? Clock::now() : Clock::time_point{};
     out.WriteData(reinterpret_cast<const byte_type*>(_cums.data()),
                   _cums.size() * sizeof(float));
     out.WriteData(reinterpret_cast<const byte_type*>(_codes.data()),
                   _codes.size() * sizeof(float));
+    if (_profile) {
+      _layout_time += write_start - start;
+      _write_time += Clock::now() - write_start;
+      _bytes_written += (_cums.size() + _codes.size()) * sizeof(float);
+    }
   }
 
   uint32_t _d;
@@ -168,6 +201,13 @@ class PanoramaQuantizerWriter final : public QuantizerWriter {
   std::vector<float> _stage;
   std::vector<float> _cums;
   std::vector<float> _codes;
+  const bool _profile = std::getenv("SDB_IVF_BUILD_PROFILE") != nullptr;
+  Clock::duration _train_time{};
+  Clock::duration _apply_time{};
+  Clock::duration _layout_time{};
+  Clock::duration _write_time{};
+  size_t _encoded_rows = 0;
+  size_t _bytes_written = 0;
 };
 
 template<VectorMetric M>

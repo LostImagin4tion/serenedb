@@ -25,6 +25,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <deque>
@@ -40,6 +41,7 @@
 #include "iresearch/store/data_input.hpp"
 #include "iresearch/store/data_output.hpp"
 #include "iresearch/utils/file_utils_ext.hpp"
+#include "iresearch/utils/log.hpp"
 #include "iresearch/utils/pg/sql_exception_macro.hpp"
 #include "iresearch/utils/shuffle.hpp"
 
@@ -544,14 +546,20 @@ CentroidsBuilder CentroidsBuilder::Create(const ColumnReader& vector_column,
       ? t
       : std::max<size_t>(
           1, static_cast<size_t>(static_cast<double>(sample_size) / rows * t));
+  using Clock = std::chrono::steady_clock;
+  const auto sample_start =
+    params.training_time ? Clock::now() : Clock::time_point{};
   auto sample =
     GatherTrainingSample(vector_column, rows, d, ctx, sample_size, kTrainSeed);
-  using Clock = std::chrono::steady_clock;
   const auto start = params.training_time ? Clock::now() : Clock::time_point{};
   auto builder = BuildFromSample(std::move(sample), d, metric, tau,
                                  params.max_fanout, params.assignment);
   if (params.training_time) {
     *params.training_time = Clock::now() - start;
+    SDB_DEBUG(IRESEARCH, "IVF sample profile rows=", rows, " sample_us=",
+              std::chrono::duration_cast<std::chrono::microseconds>(
+                start - sample_start)
+                .count());
   }
   return builder;
 }

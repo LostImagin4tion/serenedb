@@ -369,12 +369,18 @@ void IvfTermReader::WriteTermPayload(IndexOutput& out,
   }
   ColumnReader::VectorScratch scratch{_vectors->Type()};
   auto scan = _vectors->InitScan(*_ctx);
+  using Clock = std::chrono::steady_clock;
+  static const bool profile = std::getenv("SDB_IVF_BUILD_PROFILE") != nullptr;
   for (size_t b = 0; b < n;) {
     const auto m = std::min<size_t>(STANDARD_VECTOR_SIZE, n - b);
+    const auto gather_start = profile ? Clock::now() : Clock::time_point{};
     auto& out_vec = scratch.Reset();
     column_internal::GatherRows(*_vectors, scan, DocRowView{docs.data() + b, m},
                                 out_vec, /*out_offset=*/0,
                                 /*whole_output=*/true);
+    if (profile) {
+      _gather_time += Clock::now() - gather_start;
+    }
     float* vecs = duckdb::FlatVector::GetDataMutable<float>(
       duckdb::ArrayVector::GetChildMutable(out_vec));
     if (_normalize) {
@@ -388,6 +394,13 @@ void IvfTermReader::WriteTermPayload(IndexOutput& out,
 void IvfTermReader::Finish(IndexOutput& out) {
   SDB_ASSERT(_qw);
   _qw->Finish(out);
+  if (_gather_time != std::chrono::steady_clock::duration::zero()) {
+    SDB_DEBUG(
+      IRESEARCH, "IVF postings gather profile rows=", _cluster_docs.size(),
+      " gather_us=",
+      std::chrono::duration_cast<std::chrono::microseconds>(_gather_time)
+        .count());
+  }
 }
 
 yaclib::Task<> IvfWriter::Compute(const ColumnReader& col, ReadContext& ctx,

@@ -28,7 +28,9 @@
 
 #include <algorithm>
 #include <bit>
+#include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <duckdb/common/fault_points.hpp>
 #include <duckdb/parallel/task_scheduler.hpp>
 #include <iterator>
@@ -46,6 +48,7 @@
 #include "iresearch/utils/directory_utils.hpp"
 #include "iresearch/utils/down_cast.hpp"
 #include "iresearch/utils/group_commit.hpp"
+#include "iresearch/utils/log.hpp"
 #include "iresearch/utils/pg/sql_exception_macro.hpp"
 #include "iresearch/utils/type_limits.hpp"
 
@@ -91,11 +94,21 @@ void StartWriteback(const SyncFiles& files) {
 }
 
 void FinishSync(const SyncFiles& files) {
+  using Clock = std::chrono::steady_clock;
+  static const bool profile = std::getenv("SDB_IVF_BUILD_PROFILE") != nullptr;
+  const auto start = profile ? Clock::now() : Clock::time_point{};
   for (const auto& [file, segment] : files) {
     if (!file->Sync()) {
       THROW_SQL_ERROR(ERR_CODE(ERRCODE_IO_ERROR),
                       ERR_MSG("Failed to sync segment '", segment, "'"));
     }
+  }
+  if (profile && !files.empty()) {
+    SDB_DEBUG(IRESEARCH, "Index fsync profile files=", files.size(),
+              " sync_us=",
+              std::chrono::duration_cast<std::chrono::microseconds>(
+                Clock::now() - start)
+                .count());
   }
 }
 
@@ -147,7 +160,17 @@ IndexWriter::Transaction::FlushSegments(bool sync) {
     AddSyncFiles(files, entry.files, entry.meta);
   }
   duckdb::TaskScheduler::BlockingScope blocking;
+  using Clock = std::chrono::steady_clock;
+  static const bool profile = std::getenv("SDB_IVF_BUILD_PROFILE") != nullptr;
+  const auto start = profile ? Clock::now() : Clock::time_point{};
   FlushSyncs().Submit(files, SyncBatch);
+  if (profile && !files.empty()) {
+    SDB_DEBUG(IRESEARCH, "Index sync wait profile files=", files.size(),
+              " wait_us=",
+              std::chrono::duration_cast<std::chrono::microseconds>(
+                Clock::now() - start)
+                .count());
+  }
   return flushed;
 }
 
