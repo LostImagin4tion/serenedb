@@ -79,4 +79,17 @@ class IvfCudaVectors {
   sdb_ivf_cuda_panorama_layout _panorama{};
 };
 
+class IvfCudaPinned {
+ public:
+  static std::unique_ptr<IvfCudaPinned> TryCreate(void* data, size_t bytes);
+
+  explicit IvfCudaPinned(void* data) : _data{data} {}
+  IvfCudaPinned(const IvfCudaPinned&) = delete;
+  IvfCudaPinned& operator=(const IvfCudaPinned&) = delete;
+  ~IvfCudaPinned() { sdb_ivf_cuda_host_unregister(_data); }
+
+ private:
+  void* _data;
+};
+
 }  // namespace irs

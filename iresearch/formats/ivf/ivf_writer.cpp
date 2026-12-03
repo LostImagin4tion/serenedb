@@ -241,6 +241,7 @@ BuiltIvf IvfBuilder::Compute(const ColumnReader& vector_column,
   Clock::duration resident_time{};
   static const bool kPanoramaCuda =
     static_cast<bool>(std::getenv("SDB_IVF_PANORAMA_CUDA"));
+  bool pinned_gather = false;
   auto centroids = CentroidsBuilder::Create(
     vector_column, ctx, rows, _info.metric, d,
     CentroidsBuildParams{
@@ -264,6 +265,16 @@ BuiltIvf IvfBuilder::Compute(const ColumnReader& vector_column,
   {
     std::vector<float> gather;
     gather.reserve(STANDARD_VECTOR_SIZE * d);
+#ifdef SDB_IVF_BUILD_CUDA
+    static const bool kPinned =
+      static_cast<bool>(std::getenv("SDB_IVF_CUDA_PINNED"));
+    std::unique_ptr<IvfCudaPinned> pinned;
+    if (kPinned && assignment) {
+      pinned = IvfCudaPinned::TryCreate(gather.data(),
+                                        gather.capacity() * sizeof(float));
+      pinned_gather = static_cast<bool>(pinned);
+    }
+#endif
     std::vector<std::span<const float>> cents(
       needs_centroid ? STANDARD_VECTOR_SIZE : 0);
     size_t gathered = 0;
@@ -411,7 +422,8 @@ BuiltIvf IvfBuilder::Compute(const ColumnReader& vector_column,
       " largest_sample_bytes=", stats.largest_sample_bytes,
       " large_cache_fallbacks=", stats.large_cache_fallbacks,
       " resident=", resident_kind, " resident_append_us=",
-      duration_cast<microseconds>(resident_time).count());
+      duration_cast<microseconds>(resident_time).count(),
+      " pinned_gather=", pinned_gather ? 1 : 0);
   }
   return result;
 }

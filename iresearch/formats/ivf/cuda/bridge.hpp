@@ -95,6 +95,10 @@ int sdb_ivf_cuda_vectors_finish_panorama(sdb_ivf_cuda_vectors* vectors,
                                          int32_t* batches,
                                          sdb_ivf_cuda_error* error);
 
+int sdb_ivf_cuda_host_register(void* data, uint64_t bytes,
+                               sdb_ivf_cuda_error* error);
+void sdb_ivf_cuda_host_unregister(void* data);
+
 #ifdef __cplusplus
 }
 #endif

@@ -631,3 +631,21 @@ int sdb_ivf_cuda_vectors_finish_panorama(sdb_ivf_cuda_vectors* vectors,
     return 1;
   });
 }
+
+int sdb_ivf_cuda_host_register(void* data, uint64_t bytes,
+                               sdb_ivf_cuda_error* error) {
+  error->message[0] = '\0';
+  faiss::gpu::DeviceScope scope{sdb_ivf_cuda_vectors::kDevice};
+  const auto status = cudaHostRegister(data, bytes, cudaHostRegisterDefault);
+  if (status != cudaSuccess) {
+    cudaGetLastError();
+    SetError(*error, cudaGetErrorString(status));
+    return 0;
+  }
+  return 1;
+}
+
+void sdb_ivf_cuda_host_unregister(void* data) {
+  faiss::gpu::DeviceScope scope{sdb_ivf_cuda_vectors::kDevice};
+  cudaHostUnregister(data);
+}

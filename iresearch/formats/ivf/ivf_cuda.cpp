@@ -180,4 +180,13 @@ std::span<const float> IvfCudaVectors::Batches(const float* payload,
           static_cast<size_t>(batches) * _panorama.batch_size * record};
 }
 
+std::unique_ptr<IvfCudaPinned> IvfCudaPinned::TryCreate(void* data,
+                                                        size_t bytes) {
+  sdb_ivf_cuda_error error;
+  if (!sdb_ivf_cuda_host_register(data, bytes, &error)) {
+    return nullptr;
+  }
+  return std::make_unique<IvfCudaPinned>(data);
+}
+
 }  // namespace irs
