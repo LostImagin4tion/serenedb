@@ -120,7 +120,7 @@ std::unique_ptr<IvfCudaVectors> IvfCudaVectors::TryCreate(int32_t dimensions,
     CheckCuda(error.message[0] == '\0', error);
     return nullptr;
   }
-  return std::make_unique<IvfCudaVectors>(vectors);
+  return std::make_unique<IvfCudaVectors>(vectors, dimensions);
 }
 
 void IvfCudaVectors::Append(int64_t count, const float* rows) {
@@ -141,6 +141,43 @@ void IvfCudaVectors::Gather(std::span<const uint32_t> order, float* output) {
                                         static_cast<int32_t>(order.size()),
                                         order.data(), output, &error),
             error);
+}
+
+void IvfCudaVectors::SetPanorama(sdb_ivf_cuda_panorama_layout layout) {
+  sdb_ivf_cuda_error error;
+  CheckCuda(sdb_ivf_cuda_vectors_set_panorama(_vectors.get(), layout, &error),
+            error);
+  _panorama = layout;
+}
+
+std::span<const float> IvfCudaVectors::GatherPanorama(
+  std::span<const uint32_t> order) {
+  sdb_ivf_cuda_error error;
+  const float* payload = nullptr;
+  int32_t batches = 0;
+  CheckCuda(sdb_ivf_cuda_vectors_gather_panorama(
+              _vectors.get(), static_cast<int32_t>(order.size()), order.data(),
+              &payload, &batches, &error),
+            error);
+  return Batches(payload, batches);
+}
+
+std::span<const float> IvfCudaVectors::FinishPanorama() {
+  sdb_ivf_cuda_error error;
+  const float* payload = nullptr;
+  int32_t batches = 0;
+  CheckCuda(sdb_ivf_cuda_vectors_finish_panorama(_vectors.get(), &payload,
+                                                 &batches, &error),
+            error);
+  return Batches(payload, batches);
+}
+
+std::span<const float> IvfCudaVectors::Batches(const float* payload,
+                                               int32_t batches) const {
+  SDB_ASSERT(_panorama.batch_size > 0);
+  const auto record = size_t{1} + _panorama.levels + _dimensions;
+  return {payload,
+          static_cast<size_t>(batches) * _panorama.batch_size * record};
 }
 
 }  // namespace irs

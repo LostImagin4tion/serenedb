@@ -21,6 +21,9 @@
 
 #include <cstdint>
 
-void sdb_ivf_gather_rows(const float* rows, const uint32_t* order,
-                         int32_t count, int32_t dimensions, float* output,
-                         cudaStream_t stream);
+namespace irs::cuda {
+
+void GatherRows(const float* rows, const uint32_t* order, int32_t count,
+                int32_t dimensions, float* output, cudaStream_t stream);
+
+}  // namespace irs::cuda

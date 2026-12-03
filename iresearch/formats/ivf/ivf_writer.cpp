@@ -134,11 +134,33 @@ class DeviceResidentVectors final : public ResidentVectors {
     _vectors->Gather(order, out);
   }
 
-  std::string_view Kind() const noexcept final { return "device"; }
+  void SetPacking(const PanoramaLayout& layout) final {
+    _vectors->SetPanorama({
+      .batch_size = static_cast<int32_t>(layout.batch_size),
+      .levels = static_cast<int32_t>(layout.levels),
+      .level_width = static_cast<int32_t>(layout.level_width),
+    });
+    _packs = true;
+  }
+
+  bool Packs() const noexcept final { return _packs; }
+
+  std::span<const float> GatherPacked(std::span<const uint32_t> order) final {
+    return _vectors->GatherPanorama(order);
+  }
+
+  std::span<const float> FinishPacked() final {
+    return _vectors->FinishPanorama();
+  }
+
+  std::string_view Kind() const noexcept final {
+    return _packs ? "panorama" : "device";
+  }
 
  private:
   std::unique_ptr<IvfCudaVectors> _vectors;
   bool _rotates = false;
+  bool _packs = false;
 };
 #endif
 
@@ -217,6 +239,8 @@ BuiltIvf IvfBuilder::Compute(const ColumnReader& vector_column,
     resident_fallback = !resident;
   }
   Clock::duration resident_time{};
+  static const bool kPanoramaCuda =
+    static_cast<bool>(std::getenv("SDB_IVF_PANORAMA_CUDA"));
   auto centroids = CentroidsBuilder::Create(
     vector_column, ctx, rows, _info.metric, d,
     CentroidsBuildParams{
@@ -335,6 +359,9 @@ BuiltIvf IvfBuilder::Compute(const ColumnReader& vector_column,
   if (resident) {
     if (const auto* rotation = qw->Rotation()) {
       resident->SetRotation(rotation);
+      if (const auto* layout = qw->PackedLayout(); layout && kPanoramaCuda) {
+        resident->SetPacking(*layout);
+      }
     }
   }
 
@@ -541,19 +568,31 @@ void IvfTermReader::WriteTermPayload(duckdb::WriteStream& out,
     SDB_ASSERT(_cluster_offsets[cluster + 1] - first == n);
     SDB_ASSERT(_cluster_docs[first] == docs.front());
     const auto rows = _cluster_rows.subspan(first, n);
-    _gathered.resize(std::min<size_t>(STANDARD_VECTOR_SIZE, n) * _d);
+    const bool packs = _resident->Packs();
+    if (!packs) {
+      _gathered.resize(std::min<size_t>(STANDARD_VECTOR_SIZE, n) * _d);
+    }
     for (size_t b = 0; b < n;) {
       const auto m = std::min<size_t>(STANDARD_VECTOR_SIZE, n - b);
+      const auto slice = rows.subspan(b, m);
       const auto gather_start = Clock::now();
-      _resident->Gather(rows.subspan(b, m), _gathered.data());
-      const auto encode_start = Clock::now();
-      _gather_time += encode_start - gather_start;
-      if (_resident->Rotates()) {
-        _qw->EncodeRotated(out, _gathered.data(), m);
+      if (packs) {
+        const auto payload = _resident->GatherPacked(slice);
+        const auto encode_start = Clock::now();
+        _gather_time += encode_start - gather_start;
+        _qw->WritePacked(out, payload, m);
+        _encode_time += Clock::now() - encode_start;
       } else {
-        _qw->Encode(out, _gathered.data(), m);
+        _resident->Gather(slice, _gathered.data());
+        const auto encode_start = Clock::now();
+        _gather_time += encode_start - gather_start;
+        if (_resident->Rotates()) {
+          _qw->EncodeRotated(out, _gathered.data(), m);
+        } else {
+          _qw->Encode(out, _gathered.data(), m);
+        }
+        _encode_time += Clock::now() - encode_start;
       }
-      _encode_time += Clock::now() - encode_start;
       b += m;
     }
     _payload_rows += n;
@@ -584,7 +623,11 @@ void IvfTermReader::WriteTermPayload(duckdb::WriteStream& out,
 
 void IvfTermReader::Finish(duckdb::WriteStream& out) {
   SDB_ASSERT(_qw);
-  _qw->Finish(out);
+  if (_resident && _resident->Packs()) {
+    _qw->FinishPacked(out, _resident->FinishPacked());
+  } else {
+    _qw->Finish(out);
+  }
 }
 
 void IvfWriter::Compute(const ColumnReader& col, ReadContext& ctx) {

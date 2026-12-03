@@ -35,7 +35,7 @@ set_property(
     PROPERTY COMPILE_OPTIONS -Xcompiler=-ffunction-sections
 )
 
-add_library(sdb_ivf_cuda SHARED bridge.cpp gather.cu)
+add_library(sdb_ivf_cuda SHARED bridge.cpp gather.cu panorama.cu)
 
 if(FAISS_GPU_STATIC)
     target_link_libraries(

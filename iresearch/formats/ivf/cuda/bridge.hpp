@@ -40,6 +40,12 @@ typedef struct {
   uint64_t large_cache_fallbacks;
 } sdb_ivf_cuda_training_stats;
 
+typedef struct {
+  int32_t batch_size;
+  int32_t levels;
+  int32_t level_width;
+} sdb_ivf_cuda_panorama_layout;
+
 sdb_ivf_cuda_index* sdb_ivf_cuda_create(int32_t dimensions,
                                         sdb_ivf_cuda_error* error);
 void sdb_ivf_cuda_destroy(sdb_ivf_cuda_index* index);
@@ -76,6 +82,18 @@ int sdb_ivf_cuda_vectors_set_rotation(sdb_ivf_cuda_vectors* vectors,
 int sdb_ivf_cuda_vectors_gather(sdb_ivf_cuda_vectors* vectors, int32_t count,
                                 const uint32_t* order, float* output,
                                 sdb_ivf_cuda_error* error);
+int sdb_ivf_cuda_vectors_set_panorama(sdb_ivf_cuda_vectors* vectors,
+                                      sdb_ivf_cuda_panorama_layout layout,
+                                      sdb_ivf_cuda_error* error);
+int sdb_ivf_cuda_vectors_gather_panorama(sdb_ivf_cuda_vectors* vectors,
+                                         int32_t count, const uint32_t* order,
+                                         const float** payload,
+                                         int32_t* batches,
+                                         sdb_ivf_cuda_error* error);
+int sdb_ivf_cuda_vectors_finish_panorama(sdb_ivf_cuda_vectors* vectors,
+                                         const float** payload,
+                                         int32_t* batches,
+                                         sdb_ivf_cuda_error* error);
 
 #ifdef __cplusplus
 }

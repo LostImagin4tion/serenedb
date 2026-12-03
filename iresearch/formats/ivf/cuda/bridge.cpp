@@ -34,6 +34,7 @@
 #include "faiss/gpu/utils/DeviceUtils.h"
 #include "faiss/impl/FaissAssert.h"
 #include "gather.hpp"
+#include "panorama.hpp"
 
 namespace {
 
@@ -295,9 +296,12 @@ struct sdb_ivf_cuda_vectors {
   sdb_ivf_cuda_vectors& operator=(const sdb_ivf_cuda_vectors&) = delete;
 
   ~sdb_ivf_cuda_vectors() {
+    faiss::gpu::DeviceScope scope{kDevice};
     if (rows) {
-      faiss::gpu::DeviceScope scope{kDevice};
       cudaFree(rows);
+    }
+    if (host_packed) {
+      cudaFreeHost(host_packed);
     }
   }
 
@@ -325,47 +329,137 @@ struct sdb_ivf_cuda_vectors {
   }
 
   void Gather(int32_t count, const uint32_t* host_order, float* host_output) {
-    FAISS_THROW_IF_NOT(count > 0 && count <= batch && host_order &&
-                       host_output);
+    FAISS_THROW_IF_NOT(host_output);
     faiss::gpu::DeviceScope scope{kDevice};
-    try {
-      CheckRuntime(
-        cudaMemcpyAsync(order.get(), host_order, count * sizeof(uint32_t),
-                        cudaMemcpyHostToDevice, stream),
-        "Uploading resident order");
-      sdb_ivf_gather_rows(static_cast<const float*>(rows),
-                          static_cast<const uint32_t*>(order.get()), count,
-                          dimensions, static_cast<float*>(gathered.get()),
-                          stream);
-      CheckRuntime(cudaGetLastError(), "Gathering resident IVF vectors");
-      const void* result = gathered.get();
-      if (matrix.get()) {
-        constexpr float one = 1.f;
-        constexpr float zero = 0.f;
-        CheckBlas(
-          cublasSgemm(handle, CUBLAS_OP_T, CUBLAS_OP_N, dimensions, count,
-                      dimensions, &one, static_cast<const float*>(matrix.get()),
-                      dimensions, static_cast<const float*>(gathered.get()),
-                      dimensions, &zero, static_cast<float*>(rotated.get()),
-                      dimensions),
-          "Rotating resident IVF vectors");
-        result = rotated.get();
-      }
-      CheckRuntime(cudaMemcpyAsync(host_output, result, Bytes(count),
-                                   cudaMemcpyDeviceToHost, stream),
-                   "Downloading resident IVF vectors");
-    } catch (...) {
-      cudaStreamSynchronize(stream);
-      throw;
+    Synchronized(
+      [&] {
+        const auto* result = Prepare(count, host_order);
+        CheckRuntime(cudaMemcpyAsync(host_output, result, Bytes(count),
+                                     cudaMemcpyDeviceToHost, stream),
+                     "Downloading resident IVF vectors");
+      },
+      "Waiting for resident IVF vectors");
+  }
+
+  void SetPanorama(sdb_ivf_cuda_panorama_layout layout) {
+    FAISS_THROW_IF_NOT(matrix.get() && panorama.batch_size == 0 &&
+                       layout.batch_size > 0 && layout.levels > 0 &&
+                       layout.level_width > 0);
+    faiss::gpu::DeviceScope scope{kDevice};
+    panorama = layout;
+    tail = Allocate(Bytes(layout.batch_size));
+    const auto bytes = PanoramaBytes(MaxPackedRows());
+    packed = Allocate(bytes);
+    CheckRuntime(cudaHostAlloc(reinterpret_cast<void**>(&host_packed), bytes,
+                               cudaHostAllocDefault),
+                 "Allocating the pinned Panorama payload");
+  }
+
+  void GatherPanorama(int32_t count, const uint32_t* host_order,
+                      const float** payload, int32_t* batches) {
+    FAISS_THROW_IF_NOT(panorama.batch_size > 0 && payload && batches);
+    faiss::gpu::DeviceScope scope{kDevice};
+    const int32_t total = pending + count;
+    const int32_t complete = total - total % panorama.batch_size;
+    Synchronized(
+      [&] {
+        const auto* result = Prepare(count, host_order);
+        if (complete != 0) {
+          Pack(result, complete, complete);
+        }
+        const int32_t consumed = complete == 0 ? 0 : complete - pending;
+        const int32_t kept = count - consumed;
+        if (kept != 0) {
+          const int32_t at = complete == 0 ? pending : 0;
+          CheckRuntime(
+            cudaMemcpyAsync(Tail() + static_cast<size_t>(at) * dimensions,
+                            result + static_cast<size_t>(consumed) * dimensions,
+                            Bytes(kept), cudaMemcpyDeviceToDevice, stream),
+            "Retaining the partial Panorama batch");
+        }
+      },
+      "Waiting for Panorama batches");
+    pending = total % panorama.batch_size;
+    *payload = host_packed;
+    *batches = complete / panorama.batch_size;
+  }
+
+  void FinishPanorama(const float** payload, int32_t* batches) {
+    FAISS_THROW_IF_NOT(panorama.batch_size > 0 && payload && batches);
+    *payload = host_packed;
+    *batches = 0;
+    if (pending == 0) {
+      return;
     }
-    CheckRuntime(cudaStreamSynchronize(stream),
-                 "Waiting for resident IVF vectors");
+    faiss::gpu::DeviceScope scope{kDevice};
+    Synchronized([&] { Pack(nullptr, pending, panorama.batch_size); },
+                 "Waiting for the final Panorama batch");
+    pending = 0;
+    *batches = 1;
   }
 
   static constexpr int kDevice = 0;
 
   size_t Bytes(int64_t count) const {
     return static_cast<size_t>(count) * dimensions * sizeof(float);
+  }
+
+  size_t PanoramaBytes(int64_t count) const {
+    return static_cast<size_t>(count) *
+           (size_t{1} + panorama.levels + dimensions) * sizeof(float);
+  }
+
+  int32_t MaxPackedRows() const {
+    return (panorama.batch_size - 1 + batch) / panorama.batch_size *
+           panorama.batch_size;
+  }
+
+  float* Tail() { return static_cast<float*>(tail.get()); }
+
+  void Synchronized(auto&& operation, const char* waiting) {
+    try {
+      operation();
+    } catch (...) {
+      cudaStreamSynchronize(stream);
+      throw;
+    }
+    CheckRuntime(cudaStreamSynchronize(stream), waiting);
+  }
+
+  const float* Prepare(int32_t count, const uint32_t* host_order) {
+    FAISS_THROW_IF_NOT(count > 0 && count <= batch && host_order);
+    CheckRuntime(
+      cudaMemcpyAsync(order.get(), host_order, count * sizeof(uint32_t),
+                      cudaMemcpyHostToDevice, stream),
+      "Uploading resident order");
+    irs::cuda::GatherRows(static_cast<const float*>(rows),
+                          static_cast<const uint32_t*>(order.get()), count,
+                          dimensions, static_cast<float*>(gathered.get()),
+                          stream);
+    CheckRuntime(cudaGetLastError(), "Gathering resident IVF vectors");
+    if (!matrix.get()) {
+      return static_cast<const float*>(gathered.get());
+    }
+    constexpr float one = 1.f;
+    constexpr float zero = 0.f;
+    CheckBlas(cublasSgemm(
+                handle, CUBLAS_OP_T, CUBLAS_OP_N, dimensions, count, dimensions,
+                &one, static_cast<const float*>(matrix.get()), dimensions,
+                static_cast<const float*>(gathered.get()), dimensions, &zero,
+                static_cast<float*>(rotated.get()), dimensions),
+              "Rotating resident IVF vectors");
+    return static_cast<const float*>(rotated.get());
+  }
+
+  void Pack(const float* source, int32_t valid_rows, int32_t output_rows) {
+    irs::cuda::PackPanorama(panorama, dimensions, Tail(), pending, source,
+                            valid_rows, output_rows,
+                            static_cast<float*>(packed.get()), stream);
+    CheckRuntime(cudaGetLastError(), "Packing Panorama batches");
+    CheckRuntime(
+      cudaMemcpyAsync(host_packed, packed.get(), PanoramaBytes(output_rows),
+                      cudaMemcpyDeviceToHost, stream),
+      "Downloading Panorama batches");
   }
 
   faiss::gpu::GpuMemoryReservation Allocate(size_t bytes) {
@@ -386,6 +480,11 @@ struct sdb_ivf_cuda_vectors {
   faiss::gpu::GpuMemoryReservation gathered;
   faiss::gpu::GpuMemoryReservation rotated;
   faiss::gpu::GpuMemoryReservation matrix;
+  sdb_ivf_cuda_panorama_layout panorama{};
+  int32_t pending = 0;
+  faiss::gpu::GpuMemoryReservation tail;
+  faiss::gpu::GpuMemoryReservation packed;
+  float* host_packed = nullptr;
 };
 
 sdb_ivf_cuda_index* sdb_ivf_cuda_create(int32_t dimensions,
@@ -499,6 +598,36 @@ int sdb_ivf_cuda_vectors_gather(sdb_ivf_cuda_vectors* vectors, int32_t count,
                                 sdb_ivf_cuda_error* error) {
   return Call(*error, [&] {
     vectors->Gather(count, order, output);
+    return 1;
+  });
+}
+
+int sdb_ivf_cuda_vectors_set_panorama(sdb_ivf_cuda_vectors* vectors,
+                                      sdb_ivf_cuda_panorama_layout layout,
+                                      sdb_ivf_cuda_error* error) {
+  return Call(*error, [&] {
+    vectors->SetPanorama(layout);
+    return 1;
+  });
+}
+
+int sdb_ivf_cuda_vectors_gather_panorama(sdb_ivf_cuda_vectors* vectors,
+                                         int32_t count, const uint32_t* order,
+                                         const float** payload,
+                                         int32_t* batches,
+                                         sdb_ivf_cuda_error* error) {
+  return Call(*error, [&] {
+    vectors->GatherPanorama(count, order, payload, batches);
+    return 1;
+  });
+}
+
+int sdb_ivf_cuda_vectors_finish_panorama(sdb_ivf_cuda_vectors* vectors,
+                                         const float** payload,
+                                         int32_t* batches,
+                                         sdb_ivf_cuda_error* error) {
+  return Call(*error, [&] {
+    vectors->FinishPanorama(payload, batches);
     return 1;
   });
 }

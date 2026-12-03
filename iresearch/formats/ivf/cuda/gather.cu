@@ -17,13 +17,15 @@
 
 #include "gather.hpp"
 
+namespace irs::cuda {
 namespace {
 
 constexpr int kThreads = 256;
 
-__global__ void GatherRows(const float* __restrict__ rows,
-                           const uint32_t* __restrict__ order,
-                           int32_t dimensions, float* __restrict__ output) {
+__global__ void GatherRowsKernel(const float* __restrict__ rows,
+                                 const uint32_t* __restrict__ order,
+                                 int32_t dimensions,
+                                 float* __restrict__ output) {
   const auto* in = rows + static_cast<size_t>(order[blockIdx.x]) * dimensions;
   auto* out = output + static_cast<size_t>(blockIdx.x) * dimensions;
   for (int32_t i = threadIdx.x; i < dimensions; i += blockDim.x) {
@@ -33,8 +35,10 @@ __global__ void GatherRows(const float* __restrict__ rows,
 
 }  // namespace
 
-void sdb_ivf_gather_rows(const float* rows, const uint32_t* order,
-                         int32_t count, int32_t dimensions, float* output,
-                         cudaStream_t stream) {
-  GatherRows<<<count, kThreads, 0, stream>>>(rows, order, dimensions, output);
+void GatherRows(const float* rows, const uint32_t* order, int32_t count,
+                int32_t dimensions, float* output, cudaStream_t stream) {
+  GatherRowsKernel<<<count, kThreads, 0, stream>>>(rows, order, dimensions,
+                                                   output);
 }
+
+}  // namespace irs::cuda

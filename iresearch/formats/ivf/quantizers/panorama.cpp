@@ -94,6 +94,11 @@ class PanoramaQuantizerWriter final : public QuantizerWriter {
 #endif
     _pano = MakePanorama(_d, faiss::Panorama::kDefaultBatchSize);
     SDB_ASSERT(_pano->n_levels == PanoramaLevels(_d));
+    _layout = {
+      .batch_size = static_cast<uint32_t>(_pano->batch_size),
+      .levels = static_cast<uint32_t>(_pano->n_levels),
+      .level_width = static_cast<uint32_t>(_pano->level_width_floats),
+    };
   }
 
   PayloadBlockSetting BlockSetting() const noexcept final {
@@ -145,6 +150,33 @@ class PanoramaQuantizerWriter final : public QuantizerWriter {
       return;
     }
     Stage(out, vecs, vecs, n);
+  }
+
+  const PanoramaLayout* PackedLayout() const noexcept final {
+    return _pano ? &_layout : nullptr;
+  }
+
+  void WritePacked(duckdb::WriteStream& out, std::span<const float> payload,
+                   size_t rows) final {
+    SDB_ASSERT(_pano);
+    const size_t batch = _pano->batch_size;
+    SDB_ASSERT(payload.size() == (_pending + rows) / batch * batch *
+                                   (size_t{_d} + _layout.levels + 1));
+    out.WriteData(reinterpret_cast<const byte_type*>(payload.data()),
+                  payload.size() * sizeof(float));
+    _pending = (_pending + rows) % batch;
+  }
+
+  void FinishPacked(duckdb::WriteStream& out,
+                    std::span<const float> payload) final {
+    SDB_ASSERT(_pano);
+    SDB_ASSERT(payload.size() ==
+               (_pending == 0
+                  ? 0
+                  : _pano->batch_size * (size_t{_d} + _layout.levels + 1)));
+    out.WriteData(reinterpret_cast<const byte_type*>(payload.data()),
+                  payload.size() * sizeof(float));
+    _pending = 0;
   }
 
   void Finish(duckdb::WriteStream& out) final {
@@ -219,6 +251,7 @@ class PanoramaQuantizerWriter final : public QuantizerWriter {
   VectorMetric _metric;
   faiss::PCAMatrix _rotation;
   std::optional<faiss::Panorama> _pano;
+  PanoramaLayout _layout;
   size_t _pending = 0;
   std::vector<float> _stage;
   std::vector<float> _cums;

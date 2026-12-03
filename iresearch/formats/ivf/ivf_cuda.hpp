@@ -58,16 +58,25 @@ class IvfCudaVectors {
                                                    int64_t capacity,
                                                    int32_t batch);
 
-  explicit IvfCudaVectors(sdb_ivf_cuda_vectors* vectors)
-    : _vectors{vectors, sdb_ivf_cuda_vectors_destroy} {}
+  IvfCudaVectors(sdb_ivf_cuda_vectors* vectors, int32_t dimensions)
+    : _vectors{vectors, sdb_ivf_cuda_vectors_destroy},
+      _dimensions{dimensions} {}
 
   void Append(int64_t count, const float* rows);
   void SetRotation(const float* matrix);
   void Gather(std::span<const uint32_t> order, float* output);
 
+  void SetPanorama(sdb_ivf_cuda_panorama_layout layout);
+  std::span<const float> GatherPanorama(std::span<const uint32_t> order);
+  std::span<const float> FinishPanorama();
+
  private:
+  std::span<const float> Batches(const float* payload, int32_t batches) const;
+
   std::unique_ptr<sdb_ivf_cuda_vectors, decltype(&sdb_ivf_cuda_vectors_destroy)>
     _vectors;
+  int32_t _dimensions;
+  sdb_ivf_cuda_panorama_layout _panorama{};
 };
 
 }  // namespace irs
