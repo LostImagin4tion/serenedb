@@ -59,20 +59,14 @@ class ResidentVectors {
   virtual ~ResidentVectors() = default;
 
   virtual void Append(const float* rows, size_t n) = 0;
-  virtual void SetRotation(const float* /*matrix*/) {}
-  virtual bool Rotates() const noexcept { return false; }
+  virtual void SetRotation(const float* matrix) = 0;
+  virtual bool Rotates() const noexcept = 0;
   virtual void Gather(std::span<const uint32_t> order, float* out) = 0;
-  virtual void SetPacking(const PanoramaLayout& /*layout*/) {}
-  virtual bool Packs() const noexcept { return false; }
+  virtual void SetPacking(const PanoramaLayout& layout) = 0;
+  virtual bool Packs() const noexcept = 0;
   virtual std::span<const float> GatherPacked(
-    std::span<const uint32_t> /*order*/) {
-    SDB_ASSERT(false);
-    return {};
-  }
-  virtual std::span<const float> FinishPacked() {
-    SDB_ASSERT(false);
-    return {};
-  }
+    std::span<const uint32_t> order) = 0;
+  virtual std::span<const float> FinishPacked() = 0;
   virtual std::string_view Kind() const noexcept = 0;
 };
 

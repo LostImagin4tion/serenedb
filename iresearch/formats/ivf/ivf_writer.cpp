@@ -68,51 +68,6 @@ struct DocRowView {
   }
 };
 
-enum class ResidentMode : uint8_t {
-  None,
-  Host,
-  Device,
-};
-
-ResidentMode ResidentModeFromEnv() {
-  const auto* mode = std::getenv("SDB_IVF_RESIDENT_VECTORS");
-  if (!mode) {
-    return ResidentMode::None;
-  }
-  if (std::string_view{mode} == "host") {
-    return ResidentMode::Host;
-  }
-  if (std::string_view{mode} == "device") {
-    return ResidentMode::Device;
-  }
-  return ResidentMode::None;
-}
-
-class HostResidentVectors final : public ResidentVectors {
- public:
-  HostResidentVectors(uint32_t d, uint64_t rows) : _d{d} {
-    _rows.reserve(rows * d);
-  }
-
-  void Append(const float* rows, size_t n) final {
-    _rows.insert(_rows.end(), rows, rows + n * _d);
-  }
-
-  void Gather(std::span<const uint32_t> order, float* out) final {
-    for (const auto row : order) {
-      std::memcpy(out, _rows.data() + size_t{row} * _d,
-                  size_t{_d} * sizeof(float));
-      out += _d;
-    }
-  }
-
-  std::string_view Kind() const noexcept final { return "host"; }
-
- private:
-  uint32_t _d;
-  std::vector<float> _rows;
-};
-
 #ifdef SDB_IVF_BUILD_CUDA
 class DeviceResidentVectors final : public ResidentVectors {
  public:
@@ -162,28 +117,17 @@ class DeviceResidentVectors final : public ResidentVectors {
   bool _rotates = false;
   bool _packs = false;
 };
-#endif
 
-std::unique_ptr<ResidentVectors> MakeResidentVectors(ResidentMode mode,
-                                                     uint32_t d,
+std::unique_ptr<ResidentVectors> MakeResidentVectors(uint32_t d,
                                                      uint64_t rows) {
-  switch (mode) {
-    case ResidentMode::None:
-      return nullptr;
-    case ResidentMode::Host:
-      return std::make_unique<HostResidentVectors>(d, rows);
-    case ResidentMode::Device:
-#ifdef SDB_IVF_BUILD_CUDA
-      if (auto vectors = IvfCudaVectors::TryCreate(static_cast<int32_t>(d),
-                                                   static_cast<int64_t>(rows),
-                                                   STANDARD_VECTOR_SIZE)) {
-        return std::make_unique<DeviceResidentVectors>(std::move(vectors));
-      }
-#endif
-      return nullptr;
+  auto vectors = IvfCudaVectors::TryCreate(
+    static_cast<int32_t>(d), static_cast<int64_t>(rows), STANDARD_VECTOR_SIZE);
+  if (!vectors) {
+    return nullptr;
   }
-  return nullptr;
+  return std::make_unique<DeviceResidentVectors>(std::move(vectors));
 }
+#endif
 
 }  // namespace
 
@@ -214,6 +158,9 @@ BuiltIvf IvfBuilder::Compute(const ColumnReader& vector_column,
   size_t gpu_batches = 0;
   std::unique_ptr<IvfCudaIndex> assignment;
   IvfCudaIndex* root_assignment = nullptr;
+  std::unique_ptr<ResidentVectors> resident;
+  bool resident_fallback = false;
+  bool pack_on_cuda = false;
 #ifdef SDB_IVF_BUILD_CUDA
   static const bool cpu_training =
     static_cast<bool>(std::getenv("SDB_IVF_CPU_TRAINING"));
@@ -228,19 +175,18 @@ BuiltIvf IvfBuilder::Compute(const ColumnReader& vector_column,
       root_assignment = assignment.get();
     }
   }
-#endif
-  static const auto kResidentMode = ResidentModeFromEnv();
-  std::unique_ptr<ResidentVectors> resident;
-  bool resident_fallback = false;
-  if (kResidentMode != ResidentMode::None &&
-      _info.metric == VectorMetric::InnerProduct &&
-      _info.quant.kind == VectorQuantization::None) {
-    resident = MakeResidentVectors(kResidentMode, d, rows);
-    resident_fallback = !resident;
-  }
-  Clock::duration resident_time{};
-  static const bool kPanoramaCuda =
+  static const bool kResidentOnCuda =
+    static_cast<bool>(std::getenv("SDB_IVF_RESIDENT_VECTORS_CUDA"));
+  static const bool kPanoramaOnCuda =
     static_cast<bool>(std::getenv("SDB_IVF_PANORAMA_CUDA"));
+  if (kResidentOnCuda && _info.metric == VectorMetric::InnerProduct &&
+      _info.quant.kind == VectorQuantization::None) {
+    resident = MakeResidentVectors(d, rows);
+    resident_fallback = !resident;
+    pack_on_cuda = kPanoramaOnCuda;
+  }
+#endif
+  Clock::duration resident_time{};
   bool pinned_gather = false;
   auto centroids = CentroidsBuilder::Create(
     vector_column, ctx, rows, _info.metric, d,
@@ -266,10 +212,10 @@ BuiltIvf IvfBuilder::Compute(const ColumnReader& vector_column,
     std::vector<float> gather;
     gather.reserve(STANDARD_VECTOR_SIZE * d);
 #ifdef SDB_IVF_BUILD_CUDA
-    static const bool kPinned =
+    static const bool kPinGather =
       static_cast<bool>(std::getenv("SDB_IVF_CUDA_PINNED"));
     std::unique_ptr<IvfCudaPinned> pinned;
-    if (kPinned && assignment) {
+    if (kPinGather && assignment) {
       pinned = IvfCudaPinned::TryCreate(gather.data(),
                                         gather.capacity() * sizeof(float));
       pinned_gather = static_cast<bool>(pinned);
@@ -370,7 +316,7 @@ BuiltIvf IvfBuilder::Compute(const ColumnReader& vector_column,
   if (resident) {
     if (const auto* rotation = qw->Rotation()) {
       resident->SetRotation(rotation);
-      if (const auto* layout = qw->PackedLayout(); layout && kPanoramaCuda) {
+      if (const auto* layout = qw->PackedLayout(); layout && pack_on_cuda) {
         resident->SetPacking(*layout);
       }
     }
