@@ -127,26 +127,24 @@ class PanoramaQuantizerWriter final : public QuantizerWriter {
       transformed = _cuda_output.data();
     }
 #endif
-    const size_t batch = _pano->batch_size;
-    if (_stage.empty()) {
-      _stage.resize(batch * size_t{_d});
+    Stage(out, vecs, transformed, n);
+  }
+
+  const float* Rotation() const noexcept final {
+    return _pano ? _rotation.A.data() : nullptr;
+  }
+
+  void EncodeRotated(duckdb::WriteStream& out, const float* vecs,
+                     size_t n) final {
+    if (n == 0) {
+      return;
     }
-    for (size_t off = 0; off < n;) {
-      const size_t take = std::min(batch - _pending, n - off);
-      float* destination = _stage.data() + _pending * size_t{_d};
-      if (transformed) {
-        std::copy_n(transformed + off * _d, take * size_t{_d}, destination);
-      } else {
-        _rotation.apply_noalloc(static_cast<faiss::idx_t>(take),
-                                vecs + off * _d, destination);
-      }
-      _pending += take;
-      off += take;
-      if (_pending == batch) {
-        WriteBatch(out, _stage.data(), batch);
-        _pending = 0;
-      }
+    if (!_pano) {
+      out.WriteData(reinterpret_cast<const byte_type*>(vecs),
+                    n * size_t{_d} * sizeof(float));
+      return;
     }
+    Stage(out, vecs, vecs, n);
   }
 
   void Finish(duckdb::WriteStream& out) final {
@@ -179,6 +177,30 @@ class PanoramaQuantizerWriter final : public QuantizerWriter {
   }
 
  private:
+  void Stage(duckdb::WriteStream& out, const float* vecs,
+             const float* transformed, size_t n) {
+    const size_t batch = _pano->batch_size;
+    if (_stage.empty()) {
+      _stage.resize(batch * size_t{_d});
+    }
+    for (size_t off = 0; off < n;) {
+      const size_t take = std::min(batch - _pending, n - off);
+      float* destination = _stage.data() + _pending * size_t{_d};
+      if (transformed) {
+        std::copy_n(transformed + off * _d, take * size_t{_d}, destination);
+      } else {
+        _rotation.apply_noalloc(static_cast<faiss::idx_t>(take),
+                                vecs + off * _d, destination);
+      }
+      _pending += take;
+      off += take;
+      if (_pending == batch) {
+        WriteBatch(out, _stage.data(), batch);
+        _pending = 0;
+      }
+    }
+  }
+
   void WriteBatch(duckdb::WriteStream& out, const float* src, size_t count) {
     auto pano = MakePanorama(_d, count);
     _cums.assign(count * (pano.n_levels + 1), 0.f);

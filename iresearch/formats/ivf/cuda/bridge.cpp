@@ -33,6 +33,7 @@
 #include "faiss/gpu/StandardGpuResources.h"
 #include "faiss/gpu/utils/DeviceUtils.h"
 #include "faiss/impl/FaissAssert.h"
+#include "gather.hpp"
 
 namespace {
 
@@ -265,6 +266,128 @@ struct sdb_ivf_cuda_pca {
   faiss::gpu::GpuMemoryReservation output;
 };
 
+struct sdb_ivf_cuda_vectors {
+  sdb_ivf_cuda_vectors(int32_t dimensions, int64_t capacity, int32_t batch)
+    : dimensions{dimensions},
+      capacity{capacity},
+      batch{batch},
+      resources{MakeResources(0, 0)} {
+    FAISS_THROW_IF_NOT(dimensions > 0 && capacity > 0 && batch > 0);
+    faiss::gpu::DeviceScope scope{kDevice};
+    stream = resources->getDefaultStream(kDevice);
+    handle = resources->getBlasHandle(kDevice);
+    CheckBlas(cublasSetStream(handle, stream), "Setting resident stream");
+    CheckBlas(cublasSetMathMode(handle, CUBLAS_PEDANTIC_MATH),
+              "Setting resident FP32 math mode");
+    order = Allocate(static_cast<size_t>(batch) * sizeof(uint32_t));
+    gathered = Allocate(Bytes(batch));
+    rotated = Allocate(Bytes(batch));
+    const auto status = cudaMalloc(&rows, Bytes(capacity));
+    if (status == cudaErrorMemoryAllocation) {
+      cudaGetLastError();
+      rows = nullptr;
+      return;
+    }
+    CheckRuntime(status, "Allocating resident IVF vectors");
+  }
+
+  sdb_ivf_cuda_vectors(const sdb_ivf_cuda_vectors&) = delete;
+  sdb_ivf_cuda_vectors& operator=(const sdb_ivf_cuda_vectors&) = delete;
+
+  ~sdb_ivf_cuda_vectors() {
+    if (rows) {
+      faiss::gpu::DeviceScope scope{kDevice};
+      cudaFree(rows);
+    }
+  }
+
+  void Append(int64_t count, const float* host) {
+    FAISS_THROW_IF_NOT(count > 0 && host && size + count <= capacity);
+    faiss::gpu::DeviceScope scope{kDevice};
+    CheckRuntime(
+      cudaMemcpyAsync(static_cast<float*>(rows) + size * dimensions, host,
+                      Bytes(count), cudaMemcpyHostToDevice, stream),
+      "Uploading resident IVF vectors");
+    CheckRuntime(cudaStreamSynchronize(stream),
+                 "Waiting for resident IVF vectors");
+    size += count;
+  }
+
+  void SetRotation(const float* host) {
+    FAISS_THROW_IF_NOT(host);
+    faiss::gpu::DeviceScope scope{kDevice};
+    matrix = Allocate(Bytes(dimensions));
+    CheckRuntime(cudaMemcpyAsync(matrix.get(), host, Bytes(dimensions),
+                                 cudaMemcpyHostToDevice, stream),
+                 "Uploading resident rotation");
+    CheckRuntime(cudaStreamSynchronize(stream),
+                 "Waiting for resident rotation");
+  }
+
+  void Gather(int32_t count, const uint32_t* host_order, float* host_output) {
+    FAISS_THROW_IF_NOT(count > 0 && count <= batch && host_order &&
+                       host_output);
+    faiss::gpu::DeviceScope scope{kDevice};
+    try {
+      CheckRuntime(
+        cudaMemcpyAsync(order.get(), host_order, count * sizeof(uint32_t),
+                        cudaMemcpyHostToDevice, stream),
+        "Uploading resident order");
+      sdb_ivf_gather_rows(static_cast<const float*>(rows),
+                          static_cast<const uint32_t*>(order.get()), count,
+                          dimensions, static_cast<float*>(gathered.get()),
+                          stream);
+      CheckRuntime(cudaGetLastError(), "Gathering resident IVF vectors");
+      const void* result = gathered.get();
+      if (matrix.get()) {
+        constexpr float one = 1.f;
+        constexpr float zero = 0.f;
+        CheckBlas(
+          cublasSgemm(handle, CUBLAS_OP_T, CUBLAS_OP_N, dimensions, count,
+                      dimensions, &one, static_cast<const float*>(matrix.get()),
+                      dimensions, static_cast<const float*>(gathered.get()),
+                      dimensions, &zero, static_cast<float*>(rotated.get()),
+                      dimensions),
+          "Rotating resident IVF vectors");
+        result = rotated.get();
+      }
+      CheckRuntime(cudaMemcpyAsync(host_output, result, Bytes(count),
+                                   cudaMemcpyDeviceToHost, stream),
+                   "Downloading resident IVF vectors");
+    } catch (...) {
+      cudaStreamSynchronize(stream);
+      throw;
+    }
+    CheckRuntime(cudaStreamSynchronize(stream),
+                 "Waiting for resident IVF vectors");
+  }
+
+  static constexpr int kDevice = 0;
+
+  size_t Bytes(int64_t count) const {
+    return static_cast<size_t>(count) * dimensions * sizeof(float);
+  }
+
+  faiss::gpu::GpuMemoryReservation Allocate(size_t bytes) {
+    return resources->allocMemoryHandle({faiss::gpu::AllocType::Other, kDevice,
+                                         faiss::gpu::MemorySpace::Device,
+                                         stream, bytes});
+  }
+
+  int32_t dimensions;
+  int64_t capacity;
+  int32_t batch;
+  int64_t size = 0;
+  std::shared_ptr<faiss::gpu::GpuResources> resources;
+  cudaStream_t stream = nullptr;
+  cublasHandle_t handle = nullptr;
+  void* rows = nullptr;
+  faiss::gpu::GpuMemoryReservation order;
+  faiss::gpu::GpuMemoryReservation gathered;
+  faiss::gpu::GpuMemoryReservation rotated;
+  faiss::gpu::GpuMemoryReservation matrix;
+};
+
 sdb_ivf_cuda_index* sdb_ivf_cuda_create(int32_t dimensions,
                                         sdb_ivf_cuda_error* error) {
   return Call(*error, [&] {
@@ -334,6 +457,48 @@ int sdb_ivf_cuda_pca_apply(sdb_ivf_cuda_pca* pca, int32_t count,
                            sdb_ivf_cuda_error* error) {
   return Call(*error, [&] {
     pca->Apply(count, vectors, output);
+    return 1;
+  });
+}
+
+sdb_ivf_cuda_vectors* sdb_ivf_cuda_vectors_create(int32_t dimensions,
+                                                  int64_t capacity,
+                                                  int32_t batch,
+                                                  sdb_ivf_cuda_error* error) {
+  error->message[0] = '\0';
+  return Call(*error, [&]() -> sdb_ivf_cuda_vectors* {
+    auto vectors =
+      std::make_unique<sdb_ivf_cuda_vectors>(dimensions, capacity, batch);
+    return vectors->rows ? vectors.release() : nullptr;
+  });
+}
+
+void sdb_ivf_cuda_vectors_destroy(sdb_ivf_cuda_vectors* vectors) {
+  delete vectors;
+}
+
+int sdb_ivf_cuda_vectors_append(sdb_ivf_cuda_vectors* vectors, int64_t count,
+                                const float* rows, sdb_ivf_cuda_error* error) {
+  return Call(*error, [&] {
+    vectors->Append(count, rows);
+    return 1;
+  });
+}
+
+int sdb_ivf_cuda_vectors_set_rotation(sdb_ivf_cuda_vectors* vectors,
+                                      const float* matrix,
+                                      sdb_ivf_cuda_error* error) {
+  return Call(*error, [&] {
+    vectors->SetRotation(matrix);
+    return 1;
+  });
+}
+
+int sdb_ivf_cuda_vectors_gather(sdb_ivf_cuda_vectors* vectors, int32_t count,
+                                const uint32_t* order, float* output,
+                                sdb_ivf_cuda_error* error) {
+  return Call(*error, [&] {
+    vectors->Gather(count, order, output);
     return 1;
   });
 }

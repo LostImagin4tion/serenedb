@@ -68,6 +68,101 @@ struct DocRowView {
   }
 };
 
+enum class ResidentMode : uint8_t {
+  None,
+  Host,
+  Device,
+};
+
+ResidentMode ResidentModeFromEnv() {
+  const auto* mode = std::getenv("SDB_IVF_RESIDENT_VECTORS");
+  if (!mode) {
+    return ResidentMode::None;
+  }
+  if (std::string_view{mode} == "host") {
+    return ResidentMode::Host;
+  }
+  if (std::string_view{mode} == "device") {
+    return ResidentMode::Device;
+  }
+  return ResidentMode::None;
+}
+
+class HostResidentVectors final : public ResidentVectors {
+ public:
+  HostResidentVectors(uint32_t d, uint64_t rows) : _d{d} {
+    _rows.reserve(rows * d);
+  }
+
+  void Append(const float* rows, size_t n) final {
+    _rows.insert(_rows.end(), rows, rows + n * _d);
+  }
+
+  void Gather(std::span<const uint32_t> order, float* out) final {
+    for (const auto row : order) {
+      std::memcpy(out, _rows.data() + size_t{row} * _d,
+                  size_t{_d} * sizeof(float));
+      out += _d;
+    }
+  }
+
+  std::string_view Kind() const noexcept final { return "host"; }
+
+ private:
+  uint32_t _d;
+  std::vector<float> _rows;
+};
+
+#ifdef SDB_IVF_BUILD_CUDA
+class DeviceResidentVectors final : public ResidentVectors {
+ public:
+  explicit DeviceResidentVectors(std::unique_ptr<IvfCudaVectors> vectors)
+    : _vectors{std::move(vectors)} {}
+
+  void Append(const float* rows, size_t n) final {
+    _vectors->Append(static_cast<int64_t>(n), rows);
+  }
+
+  void SetRotation(const float* matrix) final {
+    _vectors->SetRotation(matrix);
+    _rotates = true;
+  }
+
+  bool Rotates() const noexcept final { return _rotates; }
+
+  void Gather(std::span<const uint32_t> order, float* out) final {
+    _vectors->Gather(order, out);
+  }
+
+  std::string_view Kind() const noexcept final { return "device"; }
+
+ private:
+  std::unique_ptr<IvfCudaVectors> _vectors;
+  bool _rotates = false;
+};
+#endif
+
+std::unique_ptr<ResidentVectors> MakeResidentVectors(ResidentMode mode,
+                                                     uint32_t d,
+                                                     uint64_t rows) {
+  switch (mode) {
+    case ResidentMode::None:
+      return nullptr;
+    case ResidentMode::Host:
+      return std::make_unique<HostResidentVectors>(d, rows);
+    case ResidentMode::Device:
+#ifdef SDB_IVF_BUILD_CUDA
+      if (auto vectors = IvfCudaVectors::TryCreate(static_cast<int32_t>(d),
+                                                   static_cast<int64_t>(rows),
+                                                   STANDARD_VECTOR_SIZE)) {
+        return std::make_unique<DeviceResidentVectors>(std::move(vectors));
+      }
+#endif
+      return nullptr;
+  }
+  return nullptr;
+}
+
 }  // namespace
 
 BuiltIvf IvfBuilder::Compute(const ColumnReader& vector_column,
@@ -112,6 +207,16 @@ BuiltIvf IvfBuilder::Compute(const ColumnReader& vector_column,
     }
   }
 #endif
+  static const auto kResidentMode = ResidentModeFromEnv();
+  std::unique_ptr<ResidentVectors> resident;
+  bool resident_fallback = false;
+  if (kResidentMode != ResidentMode::None &&
+      _info.metric == VectorMetric::InnerProduct &&
+      _info.quant.kind == VectorQuantization::None) {
+    resident = MakeResidentVectors(kResidentMode, d, rows);
+    resident_fallback = !resident;
+  }
+  Clock::duration resident_time{};
   auto centroids = CentroidsBuilder::Create(
     vector_column, ctx, rows, _info.metric, d,
     CentroidsBuildParams{
@@ -154,6 +259,13 @@ BuiltIvf IvfBuilder::Compute(const ColumnReader& vector_column,
       }
       if (normalize) {
         NormalizeRows(gather.data(), gathered, d);
+      }
+      if (resident) {
+        const auto append_start = profile ? Clock::now() : Clock::time_point{};
+        resident->Append(gather.data(), gathered);
+        if (profile) {
+          resident_time += Clock::now() - append_start;
+        }
       }
       const auto start = profile ? Clock::now() : Clock::time_point{};
       auto assigned = centroids.AssignCentroids(
@@ -220,6 +332,11 @@ BuiltIvf IvfBuilder::Compute(const ColumnReader& vector_column,
   if (sample_train && train_seen != 0) {
     qw->Train(train.data(), train.size() / d);
   }
+  if (resident) {
+    if (const auto* rotation = qw->Rotation()) {
+      resident->SetRotation(rotation);
+    }
+  }
 
   result.cluster_offsets.assign(n_clusters + 1, 0);
   for (const uint32_t c : doc_cluster) {
@@ -229,15 +346,25 @@ BuiltIvf IvfBuilder::Compute(const ColumnReader& vector_column,
     result.cluster_offsets[c + 1] += result.cluster_offsets[c];
   }
   result.cluster_docs.resize(valid_rows.size());
+  if (resident) {
+    result.cluster_rows.resize(valid_rows.size());
+  }
   {
     std::vector<uint64_t> cursor(result.cluster_offsets.begin(),
                                  result.cluster_offsets.begin() + n_clusters);
     for (size_t i = 0; i < valid_rows.size(); ++i) {
-      const uint32_t c = doc_cluster[i];
-      result.cluster_docs[cursor[c]++] = valid_rows[i];
+      const auto at = cursor[doc_cluster[i]]++;
+      result.cluster_docs[at] = valid_rows[i];
+      if (resident) {
+        result.cluster_rows[at] = static_cast<uint32_t>(i);
+      }
     }
   }
 
+  const auto resident_kind = resident            ? resident->Kind()
+                             : resident_fallback ? std::string_view{"fallback"}
+                                                 : std::string_view{"none"};
+  result.resident = std::move(resident);
   result.centroids = std::move(centroids);
   result.empty = false;
   if (profile) {
@@ -255,7 +382,9 @@ BuiltIvf IvfBuilder::Compute(const ColumnReader& vector_column,
       " large_sample_uploads=", stats.large_sample_uploads,
       " paged_sample_bytes=", stats.paged_sample_bytes,
       " largest_sample_bytes=", stats.largest_sample_bytes,
-      " large_cache_fallbacks=", stats.large_cache_fallbacks);
+      " large_cache_fallbacks=", stats.large_cache_fallbacks,
+      " resident=", resident_kind, " resident_append_us=",
+      duration_cast<microseconds>(resident_time).count());
   }
   return result;
 }
@@ -352,7 +481,8 @@ IvfTermReader::IvfTermReader(
   const ColumnReader* vectors, ReadContext* ctx, uint32_t d,
   const irs::containers::FlatHashMap<uint32_t, std::span<const float>>*
     cluster_centroids,
-  bool normalize)
+  bool normalize, std::span<const uint32_t> cluster_rows,
+  ResidentVectors* resident)
   : _cluster_docs{cluster_docs},
     _cluster_offsets{cluster_offsets},
     _qw{qw},
@@ -362,12 +492,27 @@ IvfTermReader::IvfTermReader(
     _cluster_centroids{cluster_centroids},
     _normalize{normalize},
     _count{cluster_offsets.empty() ? 0 : cluster_offsets.size() - 1},
+    _cluster_rows{cluster_rows},
+    _resident{resident},
     _meta{postings_id, IndexFeatures::Vec} {
   SDB_ASSERT(qw->BlockSetting().record_size != 0);
+  SDB_ASSERT(!resident || cluster_rows.size() == cluster_docs.size());
   key_width = kCentroidTermWidth;
 }
 
-IvfTermReader::~IvfTermReader() = default;
+IvfTermReader::~IvfTermReader() {
+  static const bool kProfile =
+    static_cast<bool>(std::getenv("SDB_IVF_BUILD_PROFILE"));
+  if (!kProfile || _payload_rows == 0) {
+    return;
+  }
+  using std::chrono::duration_cast;
+  using std::chrono::microseconds;
+  SDB_DEBUG(IRESEARCH, "IVF payload profile rows=", _payload_rows,
+            " resident=", _resident ? _resident->Kind() : "none",
+            " gather_us=", duration_cast<microseconds>(_gather_time).count(),
+            " encode_us=", duration_cast<microseconds>(_encode_time).count());
+}
 
 TermOnlyIterator::ptr IvfTermReader::iterator() const {
   _it = std::make_unique<IvfTermIterator>(_cluster_docs, _cluster_offsets);
@@ -389,11 +534,37 @@ void IvfTermReader::WriteTermPayload(duckdb::WriteStream& out,
   if (n == 0) {
     return;
   }
+  using Clock = std::chrono::steady_clock;
+  if (_resident) {
+    SDB_ASSERT(!_normalize);
+    const auto first = _cluster_offsets[cluster];
+    SDB_ASSERT(_cluster_offsets[cluster + 1] - first == n);
+    SDB_ASSERT(_cluster_docs[first] == docs.front());
+    const auto rows = _cluster_rows.subspan(first, n);
+    _gathered.resize(std::min<size_t>(STANDARD_VECTOR_SIZE, n) * _d);
+    for (size_t b = 0; b < n;) {
+      const auto m = std::min<size_t>(STANDARD_VECTOR_SIZE, n - b);
+      const auto gather_start = Clock::now();
+      _resident->Gather(rows.subspan(b, m), _gathered.data());
+      const auto encode_start = Clock::now();
+      _gather_time += encode_start - gather_start;
+      if (_resident->Rotates()) {
+        _qw->EncodeRotated(out, _gathered.data(), m);
+      } else {
+        _qw->Encode(out, _gathered.data(), m);
+      }
+      _encode_time += Clock::now() - encode_start;
+      b += m;
+    }
+    _payload_rows += n;
+    return;
+  }
   ColumnReader::VectorScratch scratch{_vectors->Type()};
   auto scan = _vectors->InitScan(*_ctx);
   for (size_t b = 0; b < n;) {
     const auto m = std::min<size_t>(STANDARD_VECTOR_SIZE, n - b);
     auto& out_vec = scratch.Reset();
+    const auto gather_start = Clock::now();
     column_internal::GatherRows(*_vectors, scan, DocRowView{docs.data() + b, m},
                                 out_vec, /*out_offset=*/0,
                                 /*whole_output=*/true);
@@ -402,9 +573,13 @@ void IvfTermReader::WriteTermPayload(duckdb::WriteStream& out,
     if (_normalize) {
       NormalizeRows(vecs, m, _d);
     }
+    const auto encode_start = Clock::now();
+    _gather_time += encode_start - gather_start;
     _qw->Encode(out, vecs, m);
+    _encode_time += Clock::now() - encode_start;
     b += m;
   }
+  _payload_rows += n;
 }
 
 void IvfTermReader::Finish(duckdb::WriteStream& out) {
@@ -451,7 +626,8 @@ const BasicTermReader* IvfWriter::ClusterReader(
       _info.index_id, _result.data.cluster_docs, _result.data.cluster_offsets,
       _result.qw.get(), col_reader.Column(_info.column_id), &ctx,
       _result.data.d, &_result.data.cluster_centroids,
-      _info.metric == VectorMetric::Cosine);
+      _info.metric == VectorMetric::Cosine, _result.data.cluster_rows,
+      _result.data.resident.get());
   }
   return _reader.get();
 }

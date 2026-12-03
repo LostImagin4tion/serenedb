@@ -22,6 +22,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <span>
 
 #include "faiss/Clustering.h"
 #include "faiss/Index.h"
@@ -49,6 +50,24 @@ class IvfCudaPca {
 
  private:
   std::unique_ptr<sdb_ivf_cuda_pca, decltype(&sdb_ivf_cuda_pca_destroy)> _pca;
+};
+
+class IvfCudaVectors {
+ public:
+  static std::unique_ptr<IvfCudaVectors> TryCreate(int32_t dimensions,
+                                                   int64_t capacity,
+                                                   int32_t batch);
+
+  explicit IvfCudaVectors(sdb_ivf_cuda_vectors* vectors)
+    : _vectors{vectors, sdb_ivf_cuda_vectors_destroy} {}
+
+  void Append(int64_t count, const float* rows);
+  void SetRotation(const float* matrix);
+  void Gather(std::span<const uint32_t> order, float* output);
+
+ private:
+  std::unique_ptr<sdb_ivf_cuda_vectors, decltype(&sdb_ivf_cuda_vectors_destroy)>
+    _vectors;
 };
 
 }  // namespace irs

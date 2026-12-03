@@ -110,4 +110,37 @@ void IvfCudaPca::Apply(int32_t count, const float* vectors,
             error);
 }
 
+std::unique_ptr<IvfCudaVectors> IvfCudaVectors::TryCreate(int32_t dimensions,
+                                                          int64_t capacity,
+                                                          int32_t batch) {
+  sdb_ivf_cuda_error error;
+  auto* vectors =
+    sdb_ivf_cuda_vectors_create(dimensions, capacity, batch, &error);
+  if (!vectors) {
+    CheckCuda(error.message[0] == '\0', error);
+    return nullptr;
+  }
+  return std::make_unique<IvfCudaVectors>(vectors);
+}
+
+void IvfCudaVectors::Append(int64_t count, const float* rows) {
+  sdb_ivf_cuda_error error;
+  CheckCuda(sdb_ivf_cuda_vectors_append(_vectors.get(), count, rows, &error),
+            error);
+}
+
+void IvfCudaVectors::SetRotation(const float* matrix) {
+  sdb_ivf_cuda_error error;
+  CheckCuda(sdb_ivf_cuda_vectors_set_rotation(_vectors.get(), matrix, &error),
+            error);
+}
+
+void IvfCudaVectors::Gather(std::span<const uint32_t> order, float* output) {
+  sdb_ivf_cuda_error error;
+  CheckCuda(sdb_ivf_cuda_vectors_gather(_vectors.get(),
+                                        static_cast<int32_t>(order.size()),
+                                        order.data(), output, &error),
+            error);
+}
+
 }  // namespace irs

@@ -25,6 +25,7 @@ extern "C" {
 
 typedef struct sdb_ivf_cuda_index sdb_ivf_cuda_index;
 typedef struct sdb_ivf_cuda_pca sdb_ivf_cuda_pca;
+typedef struct sdb_ivf_cuda_vectors sdb_ivf_cuda_vectors;
 
 typedef struct {
   char message[512];
@@ -61,6 +62,20 @@ void sdb_ivf_cuda_pca_destroy(sdb_ivf_cuda_pca* pca);
 int sdb_ivf_cuda_pca_apply(sdb_ivf_cuda_pca* pca, int32_t count,
                            const float* vectors, float* output,
                            sdb_ivf_cuda_error* error);
+
+sdb_ivf_cuda_vectors* sdb_ivf_cuda_vectors_create(int32_t dimensions,
+                                                  int64_t capacity,
+                                                  int32_t batch,
+                                                  sdb_ivf_cuda_error* error);
+void sdb_ivf_cuda_vectors_destroy(sdb_ivf_cuda_vectors* vectors);
+int sdb_ivf_cuda_vectors_append(sdb_ivf_cuda_vectors* vectors, int64_t count,
+                                const float* rows, sdb_ivf_cuda_error* error);
+int sdb_ivf_cuda_vectors_set_rotation(sdb_ivf_cuda_vectors* vectors,
+                                      const float* matrix,
+                                      sdb_ivf_cuda_error* error);
+int sdb_ivf_cuda_vectors_gather(sdb_ivf_cuda_vectors* vectors, int32_t count,
+                                const uint32_t* order, float* output,
+                                sdb_ivf_cuda_error* error);
 
 #ifdef __cplusplus
 }

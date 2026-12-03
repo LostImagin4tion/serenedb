@@ -21,10 +21,12 @@
 #pragma once
 
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <optional>
 #include <span>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -52,14 +54,27 @@ class ReadContext;
 class IndexWriter;
 class IvfTermIterator;
 
+class ResidentVectors {
+ public:
+  virtual ~ResidentVectors() = default;
+
+  virtual void Append(const float* rows, size_t n) = 0;
+  virtual void SetRotation(const float* /*matrix*/) {}
+  virtual bool Rotates() const noexcept { return false; }
+  virtual void Gather(std::span<const uint32_t> order, float* out) = 0;
+  virtual std::string_view Kind() const noexcept = 0;
+};
+
 struct BuiltIvf {
   bool empty = true;
   uint32_t d = 0;
   std::vector<doc_id_t> cluster_docs;
+  std::vector<uint32_t> cluster_rows;
   std::vector<uint64_t> cluster_offsets;
   irs::containers::FlatHashMap<uint32_t, std::span<const float>>
     cluster_centroids;
   CentroidsBuilder centroids;
+  std::unique_ptr<ResidentVectors> resident;
 };
 
 class QuantizerWriter;
@@ -83,7 +98,8 @@ class IvfTermReader final : public BasicTermReader, public TermPayloadWriter {
     const ColumnReader* vectors, ReadContext* ctx, uint32_t d,
     const irs::containers::FlatHashMap<uint32_t, std::span<const float>>*
       cluster_centroids,
-    bool normalize);
+    bool normalize, std::span<const uint32_t> cluster_rows,
+    ResidentVectors* resident);
   ~IvfTermReader() final;
 
   TermOnlyIterator::ptr iterator() const final;
@@ -121,6 +137,12 @@ class IvfTermReader final : public BasicTermReader, public TermPayloadWriter {
   bool _normalize;
   size_t _count;
   size_t _term_idx = 0;
+  std::span<const uint32_t> _cluster_rows;
+  ResidentVectors* _resident;
+  std::vector<float> _gathered;
+  size_t _payload_rows = 0;
+  std::chrono::steady_clock::duration _gather_time{};
+  std::chrono::steady_clock::duration _encode_time{};
   FieldMeta _meta;
   mutable std::unique_ptr<IvfTermIterator> _it;
 };
