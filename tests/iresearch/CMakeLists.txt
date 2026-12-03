@@ -226,6 +226,10 @@ target_link_libraries(
         search-benchmark-common
         zxc::zxc_lib
 )
+if(SDB_IVF_BUILD_CUDA)
+    target_sources(iresearch-tests PRIVATE formats/ivf/ivf_cuda_test.cpp)
+    target_link_libraries(iresearch-tests PRIVATE sdb_ivf_cuda)
+endif()
 target_include_directories(
     iresearch-tests
     SYSTEM
